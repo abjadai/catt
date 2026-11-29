@@ -68,9 +68,13 @@ for (key, value) in buck2uni.items():
 
 # add special characters
 uni2buck[u"\ufefb"] = "lA"
+uni2buck[u"\ufefc"] = "lA"
 uni2buck[u"\ufef7"] = "l>"
+uni2buck[u"\ufef8"] = "l>"
 uni2buck[u"\ufef5"] = "l|"
+uni2buck[u"\ufef6"] = "l|"
 uni2buck[u"\ufef9"] = "l<"
+uni2buck[u"\ufefa"] = "l<"
 
 # clean the arabic text from unwanted characters that may cause problem while building the language model
 def clean_text(text):
@@ -114,7 +118,7 @@ def transliterate_text(input_text, direction='bw2ar'):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        sys.stderr.write('Usage: INPUT TEXT | python {} DIRECTION(bw2ar|ar2bw)'.format(sys.argv[1]))
+        sys.stderr.write('Usage: INPUT TEXT | python {} DIRECTION(bw2ar|ar2bw)\n'.format(sys.argv[0]))
         exit(1)
     for line in sys.stdin:
         line = line if sys.argv[1] == 'bw2ar' else clean_text(line)
