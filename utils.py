@@ -122,18 +122,33 @@ LAMALEFAT_PAT = re.compile(u"["+u"".join([LAM_ALEF,
                                           LAM_ALEF_HAMZA_BELOW,
 LAM_ALEF_MADDA_ABOVE])+u"]")
 
+def normalize_ligatures(text):
+    for src, dst in (
+        (u'\ufefb', SIMPLE_LAM_ALEF),
+        (u'\ufefc', SIMPLE_LAM_ALEF),
+        (u'\ufef7', SIMPLE_LAM_ALEF_HAMZA_ABOVE),
+        (u'\ufef8', SIMPLE_LAM_ALEF_HAMZA_ABOVE),
+        (u'\ufef9', SIMPLE_LAM_ALEF_HAMZA_BELOW),
+        (u'\ufefa', SIMPLE_LAM_ALEF_HAMZA_BELOW),
+        (u'\ufef5', SIMPLE_LAM_ALEF_MADDA_ABOVE),
+        (u'\ufef6', SIMPLE_LAM_ALEF_MADDA_ABOVE),
+    ):
+        text = text.replace(src, dst)
+    return text
+
 def strip_tashkeel(text):
     text = HARAKAT_PAT.sub('', text)
-    text = re.sub(u"[\u064E]", "", text,  flags=re.UNICODE) # fattha
-    text = re.sub(u"[\u0671]", "", text,  flags=re.UNICODE) # waSla
+    text = re.sub(u"[\u064E\u0653\u0654\u0655\u0670]", "", text, flags=re.UNICODE)
+    text = re.sub(u"[\u0671]", ALEF, text, flags=re.UNICODE) # normalize alef wasla to bare alef
     return text
 
 def strip_tatweel(text):
     return re.sub(u'[%s]' % TATWEEL, '', text)
 
-# remove removing Tashkeel + removing Tatweel + non Arabic chars
+# remove Tashkeel + Tatweel + normalize ligatures + remove non-Arabic chars
 def remove_non_arabic(text):
+    text = normalize_ligatures(text)
     text = strip_tashkeel(text)
     text = strip_tatweel(text)
-    return ' '.join(re.sub(u"[^\u0621-\u063A\u0641-\u064A ]", " ", text,  flags=re.UNICODE).split())
+    return ' '.join(re.sub(u"[^\u0621-\u063A\u0641-\u064A ]", " ", text, flags=re.UNICODE).split())
 
