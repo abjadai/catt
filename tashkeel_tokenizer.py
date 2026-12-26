@@ -2,6 +2,7 @@
 
 import re
 import bw2ar
+import utils
 import torch
 import xer
 
@@ -53,6 +54,7 @@ class TashkeelTokenizer:
 
 
     def clean_text(self, text):
+        text = utils.normalize_ligatures(text)
         text = re.sub(u'[%s]' % u'\u0640', '', text) # strip tatweel
         text = text.replace('ٱ', 'ا')
         return ' '.join(re.sub(u"[^\u0621-\u063A\u0640-\u0652\u0670\u0671\ufefb\ufef7\ufef5\ufef9 ]", " ", text,  flags=re.UNICODE).split())
@@ -195,8 +197,8 @@ class TashkeelTokenizer:
 
     def remove_tashkeel(self, text):
         text = HARAKAT_PAT.sub('', text)
-        text = re.sub(u"[\u064E]", "", text,  flags=re.UNICODE) # fattha
-        text = re.sub(u"[\u0671]", "", text,  flags=re.UNICODE) # waSla
+        text = re.sub(u"[\u064E\u0653\u0654\u0655\u0670]", "", text, flags=re.UNICODE)
+        text = re.sub(u"[\u0671]", u"\u0627", text, flags=re.UNICODE) # normalize alef wasla
         return text
 
 

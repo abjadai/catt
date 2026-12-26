@@ -5,8 +5,40 @@ from tqdm import tqdm
 from pathlib import Path
 import onnxruntime as ort
 from abc import ABC, abstractmethod
-from utils import remove_non_arabic
+import re
+from utils import HARAKAT_PAT, normalize_ligatures, remove_non_arabic, strip_tashkeel, strip_tatweel
 from tashkeel_tokenizer_onnx import TashkeelTokenizer
+
+
+def _extract_diacritized_tokens(raw_text):
+    """Return list of (base_word, original_voweled_word_or_None) for Arabic words in raw_text."""
+    text = normalize_ligatures(strip_tatweel(raw_text))
+    tokens = re.findall(u"[\u0621-\u063A\u0641-\u0655\u0670\u0671]+", text, flags=re.UNICODE)
+    pairs = []
+    for tok in tokens:
+        base = strip_tashkeel(tok)
+        if not base:
+            continue
+        has_marks = bool(HARAKAT_PAT.search(tok) or u"\u0670" in tok)
+        pairs.append((base, tok.replace(u"\u0671", u"\u0627") if has_marks else None))
+    return pairs
+
+
+def _merge_user_tashkeel(raw_text, predicted_text):
+    """Restore user-supplied word diacritics when base words align."""
+    pairs = _extract_diacritized_tokens(raw_text)
+    if not any(v is not None for _, v in pairs):
+        return predicted_text
+    pred_words = predicted_text.split()
+    if len(pred_words) != len(pairs):
+        return predicted_text
+    merged = []
+    for (base, user_voweled), pred_w in zip(pairs, pred_words):
+        if user_voweled is not None and strip_tashkeel(pred_w) == base:
+            merged.append(user_voweled)
+        else:
+            merged.append(pred_w)
+    return " ".join(merged)
 
 
 class BaseONNXTashkeel(ABC):
@@ -144,7 +176,7 @@ class BaseONNXTashkeel(ABC):
         """Process a batch of input IDs - to be implemented by subclasses"""
         pass
 
-    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True):
+    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True, preserve_existing_tashkeel=False):
         """
         Add tashkeel to multiple Arabic texts
 
@@ -152,37 +184,53 @@ class BaseONNXTashkeel(ABC):
             texts (list): List of input Arabic texts
             batch_size (int): Batch size for processing
             verbose (bool): Show progress bar
+            preserve_existing_tashkeel (bool): Keep user-supplied diacritics on words that already carry tashkeel
 
         Returns:
             list: List of texts with tashkeel
         """
         processed_texts = [self._preprocess_text(text) for text in texts]
-        text_with_tashkeel = []
-        data_iter = self._get_batches(processed_texts, batch_size)
+        non_empty_indices = [i for i, t in enumerate(processed_texts) if t.strip()]
+        if not non_empty_indices:
+            return ["" for _ in texts]
+
+        non_empty_texts = [processed_texts[i] for i in non_empty_indices]
+        data_iter = self._get_batches(non_empty_texts, batch_size)
 
         if verbose:
-            num_batches = math.ceil(len(processed_texts) / batch_size)
+            num_batches = math.ceil(len(non_empty_texts) / batch_size)
             data_iter = tqdm(data_iter, total=num_batches)
 
+        predicted_non_empty = []
         for texts_mini in data_iter:
             batch_input_ids = self._prepare_batch_input(texts_mini)
             predictions = self._process_batch(batch_input_ids)
             text_with_tashkeel_mini = self.tokenizer.decode(batch_input_ids, predictions)
-            text_with_tashkeel.extend(text_with_tashkeel_mini)
+            predicted_non_empty.extend(text_with_tashkeel_mini)
 
-        return text_with_tashkeel
+        results = ["" for _ in texts]
+        for out_idx, pred in zip(non_empty_indices, predicted_non_empty):
+            if preserve_existing_tashkeel:
+                pred = _merge_user_tashkeel(texts[out_idx], pred)
+            results[out_idx] = pred
 
-    def do_tashkeel(self, text, verbose=True):
+        return results
+
+    def do_tashkeel(self, text, verbose=True, preserve_existing_tashkeel=False):
         """
         Add tashkeel to Arabic text
 
         Args:
             text (str): Input Arabic text
+            verbose (bool): Unused single-item flag kept for backward compatibility
+            preserve_existing_tashkeel (bool): Keep user-supplied diacritics on words that already carry tashkeel
 
         Returns:
             str: Text with tashkeel
         """
-        return self.do_tashkeel_batch([text], verbose=False)[0]
+        return self.do_tashkeel_batch(
+            [text], verbose=False, preserve_existing_tashkeel=preserve_existing_tashkeel
+        )[0]
 
 
 class CATTEncoderDecoder(BaseONNXTashkeel):
