@@ -22,10 +22,14 @@ model.eval().to(device)
 # list of undiacritized texts
 x = ['وقالت مجلة نيوزويك الأمريكية التحديث الجديد ل إنستجرام يمكن أن يساهم في إيقاف وكشف الحسابات المزورة بسهولة شديدة']
 
-x = [remove_non_arabic(i) for i in x]
+# True: keep the tashkeel that is already in the text and predict only the missing one
+preserve_existing_tashkeel = False
+
+if not preserve_existing_tashkeel:
+    x = [remove_non_arabic(i) for i in x]
 batch_size = 16
 verbose = True
-x_tashkeel = model.do_tashkeel_batch(x, batch_size, verbose)
+x_tashkeel = model.do_tashkeel_batch(x, batch_size, verbose, preserve_existing_tashkeel)
 
 print(x)
 print('-'*85)

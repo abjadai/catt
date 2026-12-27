@@ -27,6 +27,7 @@ note: this code is used in bw2ar.py file
 #---
 """ Constants for arabic """
 import re
+import unicodedata
 COMMA = u'\u060C'
 SEMICOLON = u'\u061B'
 QUESTION = u'\u061F'
@@ -136,6 +137,17 @@ def normalize_ligatures(text):
         text = text.replace(src, dst)
     return text
 
+DECOMPOSED_HAMZA_PAT = re.compile(u"([{0}{1}{2}])([{3}-{4}{5}]*)([{6}{7}{8}])".format(
+    ALEF, WAW, YEH, FATHATAN, SUKUN, MINI_ALEF, MADDA_ABOVE, HAMZA_ABOVE, HAMZA_BELOW))
+
+def compose_hamza(text):
+    """Join a hamza or madda stored as a separate character with its letter, e.g. alef + hamza above"""
+    def join(match):
+        letter, marks, sign = match.groups()
+        composed = unicodedata.normalize('NFC', letter + sign)
+        return composed + marks if len(composed) == 1 else match.group(0)
+    return DECOMPOSED_HAMZA_PAT.sub(join, text)
+
 def strip_tashkeel(text):
     text = HARAKAT_PAT.sub('', text)
     text = re.sub(u"[\u064E\u0653\u0654\u0655\u0670]", "", text, flags=re.UNICODE)
@@ -145,10 +157,136 @@ def strip_tashkeel(text):
 def strip_tatweel(text):
     return re.sub(u'[%s]' % TATWEEL, '', text)
 
+VOWEL_MARKS = FATHATAN + DAMMATAN + KASRATAN + FATHA + DAMMA + KASRA + SUKUN
+LETTER_MARKS_PAT = re.compile(u"([^{0}])([{0}]*)".format(
+    VOWEL_MARKS + SHADDA + MINI_ALEF + MADDA_ABOVE + HAMZA_ABOVE + HAMZA_BELOW))
+
+def split_letters_and_marks(word):
+    """Split a word into [letter, marks] pairs, e.g. [[m, damma], [H, ""], ...]"""
+    return [list(pair) for pair in LETTER_MARKS_PAT.findall(word)]
+
+def merge_word_tashkeel(user_word, predicted_word):
+    """
+    Combine the user's tashkeel with the predicted tashkeel of the same word, letter by letter.
+
+    - A letter on which the user wrote a vowel, tanwin or sukun keeps exactly what the user wrote.
+    - Any other letter takes the predicted marks, plus the shadda or dagger alif that the user wrote.
+    - Exception: a bare alef, waw or yeh stays bare when it lengthens a vowel that the user wrote and
+      the model predicted differently, because the prediction for it belongs to another reading.
+    """
+    user = split_letters_and_marks(user_word)
+    pred = split_letters_and_marks(predicted_word)
+    if [letter for letter, _ in user] != [letter for letter, _ in pred]:
+        return user_word
+
+    has_vowel = lambda marks: any(m in VOWEL_MARKS for m in marks)
+
+    # Fathatan is written either on the final alef or on the letter before it. The models write it
+    # before the alef, so follow that, and never let the word end up with two of them.
+    if len(user) > 1 and user[-1][0] in (ALEF, ALEF_MAKSURA):
+        before, last = user[-2], user[-1]
+        if FATHATAN in last[1] and FATHATAN not in pred[-1][1] and not has_vowel(before[1]):
+            # fathatan typed on the alef says nothing about shadda on the letter before it
+            shadda = SHADDA if SHADDA in before[1] + pred[-2][1] else ''
+            before[1] = before[1].replace(SHADDA, '') + shadda + FATHATAN
+            last[1] = last[1].replace(FATHATAN, '')
+        if FATHATAN in before[1]:
+            pred[-1][1] = ''
+
+    long_vowels = {ALEF: FATHA, WAW: DAMMA, YEH: KASRA}
+    merged = []
+    for i, ((letter, user_marks), (_, pred_marks)) in enumerate(zip(user, pred)):
+        if not user_marks:
+            vowel = long_vowels.get(letter)
+            lengthens_user_vowel = i > 0 and vowel and vowel in user[i-1][1] and vowel not in pred[i-1][1]
+            marks = '' if lengthens_user_vowel else pred_marks
+        elif has_vowel(user_marks):
+            marks = user_marks
+        else:
+            shadda = SHADDA if SHADDA in user_marks + pred_marks else ''
+            # a letter with shadda or dagger alif cannot carry sukun
+            vowel = ''.join(m for m in pred_marks if m in VOWEL_MARKS and m != SUKUN)
+            hamza = ''.join(m for m in user_marks if m in (MADDA_ABOVE, HAMZA_ABOVE, HAMZA_BELOW))
+            dagger = MINI_ALEF if MINI_ALEF in user_marks else ''
+            marks = hamza + shadda + vowel + dagger
+        merged.append(letter + marks)
+    return ''.join(merged)
+
 # remove Tashkeel + Tatweel + normalize ligatures + remove non-Arabic chars
 def remove_non_arabic(text):
-    text = normalize_ligatures(text)
+    text = compose_hamza(normalize_ligatures(text))
     text = strip_tashkeel(text)
     text = strip_tatweel(text)
     return ' '.join(re.sub(u"[^\u0621-\u063A\u0641-\u064A ]", " ", text, flags=re.UNICODE).split())
 
+def extract_diacritized_tokens(raw_text):
+    """Return list of (base_word, original_voweled_word_or_None) for Arabic words in raw_text."""
+    text = compose_hamza(normalize_ligatures(strip_tatweel(raw_text)))
+    tokens = re.findall(u"[\u0621-\u063A\u0641-\u0655\u0670\u0671]+", text, flags=re.UNICODE)
+    pairs = []
+    for tok in tokens:
+        base = strip_tashkeel(tok)
+        if not base:
+            continue
+        has_marks = bool(HARAKAT_PAT.search(tok) or u"\u0670" in tok)
+        pairs.append((base, tok.replace(u"\u0671", u"\u0627") if has_marks else None))
+    return pairs
+
+def merge_user_tashkeel(raw_text, predicted_text):
+    """Merge user-supplied diacritics into the prediction when base words align."""
+    pairs = extract_diacritized_tokens(raw_text)
+    if not any(v is not None for _, v in pairs):
+        return predicted_text
+    pred_words = predicted_text.split()
+    if len(pred_words) != len(pairs):
+        return predicted_text
+    merged = []
+    for (base, user_voweled), pred_w in zip(pairs, pred_words):
+        if user_voweled is not None and strip_tashkeel(pred_w) == base:
+            merged.append(merge_word_tashkeel(user_voweled, pred_w))
+        else:
+            merged.append(pred_w)
+    return " ".join(merged)
+
+def allowed_tashkeel(tokenizer, raw_text, letter_ids):
+    """
+    Find which tashkeel the model may predict for each letter, given what the user already wrote
+
+    Args:
+        tokenizer: PyTorch or ONNX TashkeelTokenizer
+        raw_text (str): Text as the user wrote it
+        letter_ids (list): Encoded letters of the same text, including BOS, EOS and padding
+
+    Returns:
+        list: For each letter, a list of booleans over tokenizer.tashkeel_list
+    """
+    tashkeel_list = tokenizer.tashkeel_list
+    allowed = [[True] * len(tashkeel_list) for _ in letter_ids]
+
+    def allow_only(i, *names):
+        allowed[i] = [name in names for name in tashkeel_list]
+
+    words = [voweled or base for base, voweled in extract_diacritized_tokens(raw_text)]
+    text = re.sub(u"[\u0653-\u0655]", "", " ".join(words))
+    letters, tashkeel = tokenizer.encode(text, test_match=False)
+    letters, tashkeel = letters.tolist(), tashkeel.tolist()
+    if letters != letter_ids[:len(letters)]:
+        return allowed
+
+    letters = [tokenizer.letters[i] for i in letters]
+    marks = [tashkeel_list[i] for i in tashkeel]
+    unmarked = tokenizer.no_tashkeel_tag
+    for i in range(1, len(letters) - 1):  # skip BOS and EOS
+        ends_word = letters[i + 1] in (' ', '<EOS>')
+        if letters[i] in ('A', 'Y') and ends_word and marks[i] == 'F' and marks[i - 1] in (unmarked, '~'):
+            # fathatan typed on a final alef: the models write it on the letter before the alef
+            allow_only(i, unmarked)
+            if marks[i - 1] == '~':
+                allow_only(i - 1, '<SFF>')
+            else:
+                allow_only(i - 1, 'F', '<SFF>')
+        elif marks[i] == '~':
+            allow_only(i, '~', *tokenizer.tags)  # shadda without a vowel: the model chooses the vowel
+        elif marks[i] != unmarked:
+            allow_only(i, marks[i])
+    return allowed
