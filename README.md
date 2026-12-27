@@ -78,6 +78,23 @@ This script will:
 
 For more details on the export process, check the `export_to_onnx.py` script configuration.
 
+ONNX models run on CPU by default. To use a GPU, choose the ONNX Runtime providers:
+```python
+model = CATTEncoderDecoder(providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
+```
+
+## Keeping Existing Tashkeel
+By default, any tashkeel in the input is removed before prediction. Use `preserve_existing_tashkeel=True` to keep it and predict only the missing tashkeel:
+```python
+model.do_tashkeel('كُتِب الدرس')                                   # كُتُبُ الدَّرْسِ
+model.do_tashkeel('كُتِب الدرس', preserve_existing_tashkeel=True)  # كُتِبَ الدَّرْسُ
+```
+It works in `do_tashkeel` and `do_tashkeel_batch`, in both the ONNX and the PyTorch models:
+- **ED models** read the existing tashkeel while predicting, so it also improves the letters that come after it.
+- **EO models** predict all letters at once, so the existing tashkeel is merged into the prediction afterwards.
+
+With the PyTorch models, pass the original text. Calling `remove_non_arabic` first would delete the existing tashkeel.
+
 
 ## How to Train?
 To start trainnig, you need to download the dataset from the `Releases` section of this repo.

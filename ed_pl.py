@@ -5,6 +5,7 @@ import pytorch_lightning as pl
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from ed import Transformer
+from utils import allowed_tashkeel, merge_user_tashkeel, remove_non_arabic
 from tqdm import tqdm
 import math
 import torch
@@ -123,7 +124,18 @@ class TashkeelModel(pl.LightningModule):
 
 
     @torch.no_grad()
-    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True):
+    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True, preserve_existing_tashkeel=False):
+        """
+        Args:
+            texts (list): List of input Arabic texts
+            batch_size (int): Batch size for processing
+            verbose (bool): Show progress bar
+            preserve_existing_tashkeel (bool): Keep the diacritics already in the text and predict only the
+                missing ones. Pass the original text: remove_non_arabic would delete those diacritics.
+        """
+        raw_texts = texts
+        if preserve_existing_tashkeel:
+            texts = [remove_non_arabic(text) for text in raw_texts]
         self.eval()
         device = next(self.parameters()).device
         text_with_tashkeel = []
@@ -140,6 +152,14 @@ class TashkeelModel(pl.LightningModule):
             target_ids = torch.LongTensor([[self.tokenizer.tashkeel_map['<BOS>']]] * len(texts_mini)).to(device)
             src = batch_input_ids.to(device)
 
+            allowed = None
+            if preserve_existing_tashkeel:
+                start = len(text_with_tashkeel)
+                allowed = torch.tensor([
+                    allowed_tashkeel(self.tokenizer, raw_text, letter_ids)
+                    for raw_text, letter_ids in zip(raw_texts[start:start + len(texts_mini)], batch_input_ids.tolist())
+                ]).to(device)
+
             src_mask = self.transformer.make_pad_mask(src, src, self.transformer.src_pad_idx, self.transformer.src_pad_idx).to(device)
             enc_src = self.transformer.encoder(src, src_mask)
 
@@ -150,15 +170,23 @@ class TashkeelModel(pl.LightningModule):
                            self.transformer.make_no_peak_mask(trg, trg).to(device)
 
                 preds = self.transformer.decoder(trg, enc_src, trg_mask, src_trg_mask)
+                logits = preds[:, -1]
+                if allowed is not None:
+                    # predict only what agrees with the user's tashkeel, so the decoder reads it in the next steps
+                    logits = logits.masked_fill(~allowed[:, i + 1], float('-inf'))
+                next_tokens = logits.argmax(1)
                 # IMPORTANT NOTE: the following code snippet is to FORCE the prediction of the input space char to output no_tashkeel tag '<NT>'
-                target_ids = torch.cat([target_ids, preds[:, -1].argmax(1).unsqueeze(1)], axis=1)
+                target_ids = torch.cat([target_ids, next_tokens.unsqueeze(1)], axis=1)
                 target_ids[self.tokenizer.letters_map[' '] == src[:, :target_ids.shape[1]]] = self.tokenizer.tashkeel_map[self.tokenizer.no_tashkeel_tag]
 #                target_ids = torch.cat([target_ids, preds[:, -1].argmax(1).unsqueeze(1)], axis=1)
             text_with_tashkeel_mini = self.tokenizer.decode(src, target_ids)
             text_with_tashkeel += text_with_tashkeel_mini
+
+        if preserve_existing_tashkeel:
+            text_with_tashkeel = [merge_user_tashkeel(raw, pred) for raw, pred in zip(raw_texts, text_with_tashkeel)]
         return text_with_tashkeel
 
 
     @torch.no_grad()
-    def do_tashkeel(self, text):
-        return self.do_tashkeel_batch([text])[0]
+    def do_tashkeel(self, text, preserve_existing_tashkeel=False):
+        return self.do_tashkeel_batch([text], preserve_existing_tashkeel=preserve_existing_tashkeel)[0]

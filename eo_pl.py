@@ -5,6 +5,7 @@ import pytorch_lightning as pl
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from eo import Transformer
+from utils import merge_user_tashkeel, remove_non_arabic
 from tqdm import tqdm
 import math
 import torch
@@ -121,7 +122,18 @@ class TashkeelModel(pl.LightningModule):
 
 
     @torch.no_grad()
-    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True):
+    def do_tashkeel_batch(self, texts, batch_size=16, verbose=True, preserve_existing_tashkeel=False):
+        """
+        Args:
+            texts (list): List of input Arabic texts
+            batch_size (int): Batch size for processing
+            verbose (bool): Show progress bar
+            preserve_existing_tashkeel (bool): Keep the diacritics already in the text and predict only the
+                missing ones. Pass the original text: remove_non_arabic would delete those diacritics.
+        """
+        raw_texts = texts
+        if preserve_existing_tashkeel:
+            texts = [remove_non_arabic(text) for text in raw_texts]
         self.eval()
         device = next(self.parameters()).device
         text_with_tashkeel = []
@@ -143,9 +155,11 @@ class TashkeelModel(pl.LightningModule):
             text_with_tashkeel_mini = self.tokenizer.decode(batch_input_ids, y_pred)
             text_with_tashkeel += text_with_tashkeel_mini
 
+        if preserve_existing_tashkeel:
+            text_with_tashkeel = [merge_user_tashkeel(raw, pred) for raw, pred in zip(raw_texts, text_with_tashkeel)]
         return text_with_tashkeel
 
 
     @torch.no_grad()
-    def do_tashkeel(self, text):
-        return self.do_tashkeel_batch([text])[0]
+    def do_tashkeel(self, text, preserve_existing_tashkeel=False):
+        return self.do_tashkeel_batch([text], preserve_existing_tashkeel=preserve_existing_tashkeel)[0]

@@ -5,40 +5,8 @@ from tqdm import tqdm
 from pathlib import Path
 import onnxruntime as ort
 from abc import ABC, abstractmethod
-import re
-from utils import HARAKAT_PAT, normalize_ligatures, remove_non_arabic, strip_tashkeel, strip_tatweel
+from utils import allowed_tashkeel, merge_user_tashkeel, remove_non_arabic
 from tashkeel_tokenizer_onnx import TashkeelTokenizer
-
-
-def _extract_diacritized_tokens(raw_text):
-    """Return list of (base_word, original_voweled_word_or_None) for Arabic words in raw_text."""
-    text = normalize_ligatures(strip_tatweel(raw_text))
-    tokens = re.findall(u"[\u0621-\u063A\u0641-\u0655\u0670\u0671]+", text, flags=re.UNICODE)
-    pairs = []
-    for tok in tokens:
-        base = strip_tashkeel(tok)
-        if not base:
-            continue
-        has_marks = bool(HARAKAT_PAT.search(tok) or u"\u0670" in tok)
-        pairs.append((base, tok.replace(u"\u0671", u"\u0627") if has_marks else None))
-    return pairs
-
-
-def _merge_user_tashkeel(raw_text, predicted_text):
-    """Restore user-supplied word diacritics when base words align."""
-    pairs = _extract_diacritized_tokens(raw_text)
-    if not any(v is not None for _, v in pairs):
-        return predicted_text
-    pred_words = predicted_text.split()
-    if len(pred_words) != len(pairs):
-        return predicted_text
-    merged = []
-    for (base, user_voweled), pred_w in zip(pairs, pred_words):
-        if user_voweled is not None and strip_tashkeel(pred_w) == base:
-            merged.append(user_voweled)
-        else:
-            merged.append(pred_w)
-    return " ".join(merged)
 
 
 class BaseONNXTashkeel(ABC):
@@ -50,7 +18,7 @@ class BaseONNXTashkeel(ABC):
     """
 
     def __init__(self, encoder_path=None, decoder_path=None, tokenizer=None,
-                 auto_preprocess=True, model_type="ed_model"):
+                 auto_preprocess=True, model_type="ed_model", providers=None):
         """
         Initialize ONNX Tashkeel model
 
@@ -60,9 +28,12 @@ class BaseONNXTashkeel(ABC):
             tokenizer (TashkeelTokenizer, optional): Tokenizer instance
             auto_preprocess (bool): Automatically preprocess text (remove non-Arabic)
             model_type (str): Type of model ("ed_model" or "eo_model")
+            providers (list, optional): ONNX Runtime execution providers, e.g.
+                ['CUDAExecutionProvider', 'CPUExecutionProvider'] to run on GPU. Default: CPU
         """
         self.tokenizer = tokenizer or TashkeelTokenizer()
         self.auto_preprocess = auto_preprocess
+        self.providers = providers
         self.src_pad_idx = self.tokenizer.letters_map['<PAD>']
 
         # Set model-specific paths
@@ -89,8 +60,8 @@ class BaseONNXTashkeel(ABC):
         if not os.path.exists(decoder_path):
             raise FileNotFoundError(f"Decoder ONNX file not found: {decoder_path}")
 
-        self.encoder_session = ort.InferenceSession(encoder_path)
-        self.decoder_session = ort.InferenceSession(decoder_path)
+        self.encoder_session = ort.InferenceSession(encoder_path, providers=self.providers)
+        self.decoder_session = ort.InferenceSession(decoder_path, providers=self.providers)
         print("✅ Loaded model successfully!")
 
     def _preprocess_text(self, text):
@@ -171,9 +142,21 @@ class BaseONNXTashkeel(ABC):
         predictions[space_mask] = self.tokenizer.tashkeel_map[self.tokenizer.no_tashkeel_tag]
         return predictions
 
+    def _get_allowed_tashkeel(self, raw_texts, batch_input_ids):
+        """Boolean array (batch, letters, tashkeel) of what the user's own tashkeel lets the model predict"""
+        return np.array([
+            allowed_tashkeel(self.tokenizer, raw_text, letter_ids.tolist())
+            for raw_text, letter_ids in zip(raw_texts, batch_input_ids)
+        ])
+
     @abstractmethod
-    def _process_batch(self, batch_input_ids):
-        """Process a batch of input IDs - to be implemented by subclasses"""
+    def _process_batch(self, batch_input_ids, allowed=None):
+        """
+        Process a batch of input IDs - to be implemented by subclasses
+
+        allowed comes from _get_allowed_tashkeel. Models that cannot condition on
+        existing tashkeel ignore it.
+        """
         pass
 
     def do_tashkeel_batch(self, texts, batch_size=16, verbose=True, preserve_existing_tashkeel=False):
@@ -184,13 +167,13 @@ class BaseONNXTashkeel(ABC):
             texts (list): List of input Arabic texts
             batch_size (int): Batch size for processing
             verbose (bool): Show progress bar
-            preserve_existing_tashkeel (bool): Keep user-supplied diacritics on words that already carry tashkeel
+            preserve_existing_tashkeel (bool): Keep the diacritics already in the text and predict only the missing ones
 
         Returns:
             list: List of texts with tashkeel
         """
         processed_texts = [self._preprocess_text(text) for text in texts]
-        non_empty_indices = [i for i, t in enumerate(processed_texts) if t.strip()]
+        non_empty_indices = [i for i, t in enumerate(processed_texts) if remove_non_arabic(t)]
         if not non_empty_indices:
             return ["" for _ in texts]
 
@@ -204,14 +187,19 @@ class BaseONNXTashkeel(ABC):
         predicted_non_empty = []
         for texts_mini in data_iter:
             batch_input_ids = self._prepare_batch_input(texts_mini)
-            predictions = self._process_batch(batch_input_ids)
+            allowed = None
+            if preserve_existing_tashkeel:
+                start = len(predicted_non_empty)
+                raw_texts_mini = [texts[i] for i in non_empty_indices[start:start + len(texts_mini)]]
+                allowed = self._get_allowed_tashkeel(raw_texts_mini, batch_input_ids)
+            predictions = self._process_batch(batch_input_ids, allowed)
             text_with_tashkeel_mini = self.tokenizer.decode(batch_input_ids, predictions)
             predicted_non_empty.extend(text_with_tashkeel_mini)
 
         results = ["" for _ in texts]
         for out_idx, pred in zip(non_empty_indices, predicted_non_empty):
             if preserve_existing_tashkeel:
-                pred = _merge_user_tashkeel(texts[out_idx], pred)
+                pred = merge_user_tashkeel(texts[out_idx], pred)
             results[out_idx] = pred
 
         return results
@@ -223,7 +211,7 @@ class BaseONNXTashkeel(ABC):
         Args:
             text (str): Input Arabic text
             verbose (bool): Unused single-item flag kept for backward compatibility
-            preserve_existing_tashkeel (bool): Keep user-supplied diacritics on words that already carry tashkeel
+            preserve_existing_tashkeel (bool): Keep the diacritics already in the text and predict only the missing ones
 
         Returns:
             str: Text with tashkeel
@@ -239,9 +227,9 @@ class CATTEncoderDecoder(BaseONNXTashkeel):
     """
 
     def __init__(self, encoder_path=None, decoder_path=None, tokenizer=None,
-                 auto_preprocess=True):
+                 auto_preprocess=True, providers=None):
         """Initialize encoder-decoder model"""
-        super().__init__(encoder_path, decoder_path, tokenizer, auto_preprocess, "ed_model")
+        super().__init__(encoder_path, decoder_path, tokenizer, auto_preprocess, "ed_model", providers)
         self.trg_pad_idx = self.tokenizer.tashkeel_map['<PAD>']
 
     def _run_decoder(self, trg_np, enc_src_np, src_np):
@@ -266,8 +254,13 @@ class CATTEncoderDecoder(BaseONNXTashkeel):
 
         return self.decoder_session.run(None, decoder_inputs)[0]
 
-    def _process_batch(self, batch_input_ids):
-        """Process batch using encoder-decoder with autoregressive decoding"""
+    def _process_batch(self, batch_input_ids, allowed=None):
+        """
+        Process batch using encoder-decoder with autoregressive decoding
+
+        The user's tashkeel is fed to the decoder in place of its own predictions, so the letters
+        that come after it are predicted in agreement with it.
+        """
         src = batch_input_ids
         enc_src = self._run_encoder(src)
 
@@ -277,7 +270,10 @@ class CATTEncoderDecoder(BaseONNXTashkeel):
         # Autoregressive decoding loop
         for i in range(src.shape[1] - 1):
             preds = self._run_decoder(target_ids, enc_src, src)
-            next_tokens = np.argmax(preds[:, -1, :], axis=1)
+            logits = preds[:, -1, :]
+            if allowed is not None:
+                logits = np.where(allowed[:, i + 1], logits, -np.inf)
+            next_tokens = np.argmax(logits, axis=1)
             target_ids = np.concatenate([target_ids, np.expand_dims(next_tokens, 1)], axis=1)
 
             # Apply space handling logic
@@ -292,17 +288,21 @@ class CATTEncoderOnly(BaseONNXTashkeel):
     """
 
     def __init__(self, encoder_path=None, decoder_path=None, tokenizer=None,
-                 auto_preprocess=True):
+                 auto_preprocess=True, providers=None):
         """Initialize encoder-only model"""
-        super().__init__(encoder_path, decoder_path, tokenizer, auto_preprocess, "eo_model")
+        super().__init__(encoder_path, decoder_path, tokenizer, auto_preprocess, "eo_model", providers)
 
     def _run_decoder(self, enc_src_np):
         """Run decoder using ONNX"""
         decoder_inputs = {'enc_src': enc_src_np}
         return self.decoder_session.run(None, decoder_inputs)[0]
 
-    def _process_batch(self, batch_input_ids):
-        """Process batch using encoder-only architecture"""
+    def _process_batch(self, batch_input_ids, allowed=None):
+        """
+        Process batch using encoder-only architecture
+
+        All letters are predicted at once without seeing any tashkeel, so allowed is unused.
+        """
         # Remove BOS and EOS tokens
         batch_input_ids = batch_input_ids[:, 1:-1]
 

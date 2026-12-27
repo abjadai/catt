@@ -81,6 +81,7 @@ def _export_encoder(pl_model, tokenizer, encoder_path, max_len=1024):
             encoder_wrapper,
             (dummy_src, dummy_src_mask),
             encoder_path,
+            dynamo=False,  # the newer exporter needs the extra onnxscript package
             export_params=True,
             opset_version=11,
             do_constant_folding=True,
@@ -158,6 +159,7 @@ def _export_decoder(pl_model, tokenizer, decoder_path, max_len=1024, d_model=512
             decoder_wrapper,
             decoder_input,
             decoder_path,
+            dynamo=False,
             export_params=True,
             opset_version=11,
             do_constant_folding=True,
@@ -217,7 +219,7 @@ if __name__ == "__main__":
 
     print('ckpt_path is:', ckpt_path)
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = 'cpu' # exporting does not need a GPU
     print('device:', device)
 
     max_seq_len = 1024
@@ -249,7 +251,7 @@ if __name__ == "__main__":
 
     print('ckpt_path is:', ckpt_path)
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = 'cpu' # exporting does not need a GPU
     print('device:', device)
 
     max_seq_len = 1024

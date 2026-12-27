@@ -54,7 +54,7 @@ class TashkeelTokenizer:
 
 
     def clean_text(self, text):
-        text = utils.normalize_ligatures(text)
+        text = utils.compose_hamza(utils.normalize_ligatures(text))
         text = re.sub(u'[%s]' % u'\u0640', '', text) # strip tatweel
         text = text.replace('ٱ', 'ا')
         return ' '.join(re.sub(u"[^\u0621-\u063A\u0640-\u0652\u0670\u0671\ufefb\ufef7\ufef5\ufef9 ]", " ", text,  flags=re.UNICODE).split())
